@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>شارت احترافي - VP على 20 شمعة</title>
+    <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #0b0e14; font-family: 'Segoe UI', Tahoma, sans-serif; overflow: hidden; height: 100vh; width: 100vw; }
+
+        #chart-container { width: 100%; height: 100%; position: relative; }
+        #chart { width: 100%; height: 100%; position: absolute; top: 0; left: 0; z-index: 1; }
+        #overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            z-index: 2; pointer-events: none;
+        }
+
+        .top-bar {
+            position: absolute; top: 0; left: 0; right: 0; height: 44px;
+            background: #151a25; border-bottom: 1px solid #1e2532;
+            display: flex; align-items: center; padding: 0 16px; gap: 12px; z-index: 10;
+        }
+        .top-bar .symbol { color: #e2e8f0; font-size: 14px; font-weight: 600; }
+        .top-bar .price { color: #10b981; font-size: 14px; font-weight: 700; }
+        .top-bar .change { color: #10b981; font-size: 12px; background: rgba(16,185,129,0.12); padding: 2px 8px; border-radius: 4px; }
+        .top-bar .timeframe { color: #94a3b8; font-size: 12px; margin-right: auto; }
+
+        .controls {
+            position: absolute; bottom: 20px; left: 20px; z-index: 10;
+            display: flex; gap: 8px; flex-wrap: wrap;
+        }
+        .btn {
+            background: #1e2532; color: #e2e8f0; border: 1px solid #334155;
+            padding: 8px 16px; border-radius: 6px; cursor: pointer;
+            font-size: 12px; font-family: inherit; transition: all 0.2s;
+        }
+        .btn:hover { background: #334155; }
+        .btn.active { background: #3b82f6; border-color: #3b82f6; }
+
+        .vp-info {
+            position: absolute; top: 60px; left: 20px; z-index: 10;
+            background: rgba(21, 26, 37, 0.9); border: 1px solid #1e2532;
+            border-radius: 8px; padding: 10px 14px; color: #94a3b8;
+            font-size: 11px; line-height: 1.6;
+        }
+        .vp-info .title { color: #e2e8f0; font-weight: 600; margin-bottom: 4px; }
+        .vp-info .poc { color: #f59e0b; }
+        .vp-info .vah { color: #3b82f6; }
+        .vp-info .val { color: #3b82f6; }
+    </style>
+</head>
+<body>
+    <div id="chart-container">
+        <div class="top-bar">
+            <span class="symbol">BTC/USDT</span>
+            <span class="price" id="currentPrice">97,450.00</span>
+            <span class="change" id="priceChange">+1.24%</span>
+            <span class="timeframe">1m</span>
+        </div>
+
+        <div class="vp-info" id="vpInfo">
+            <div class="title">📊 Volume Profile (20 candles)</div>
+            <div class="poc">POC: <span id="pocVal">--</span></div>
+            <div class="vah">VAH: <span id="vahVal">--</span></div>
+            <div class="val">VAL: <span id="valVal">--</span></div>
+        </div>
+
+        <div id="chart"></div>
+        <canvas id="overlay"></canvas>
+
+        <div class="controls">
+            <button class="btn active" onclick="toggleVP()">VP 20</button>
+            <button class="btn active" onclick="togglePOC()">POC</button>
+            <button class="btn" onclick="toggleZones()">Zones</button>
+            <button class="btn" onclick="toggleMA()">MA</button>
+            <button class="btn" onclick="addSignal()">+ Signal</button>
+        </div>
+    </div>
+
+    <script>
+        // ============================================
+        // 1. DATA ENGINE
+        // ============================================
+        class ChartDataEngine {
+            constructor() {
+                this.candles = [];
+                this.listeners = [];
+            }
+            setData(candles) {
+                this.candles = candles;
+                this.notify('data');
+            }
+            update(candle) {
+                const last = this.candles[this.candles.length - 1];
+                if (last && last.time === candle.time) Object.assign(last, candle);
+                else this.candles.push(candle);
+                this.notify('update');
+            }
+            getCandles() { return this.candles; }
+            getLast(n = 1) {
+                if (n === 1) return this.candles[this.candles.length - 1];
+                return this.candles.slice(-n);
+            }
+            subscribe(cb) { this.listeners.push(cb); }
+            notify(e) { this.listeners.forEach(cb => cb(e, this.candles)); }
+        }
+        const dataEngine = new ChartDataEngine();
+
+        // ============================================
+        // 2. CHART API
+        // ============================================
+        class ChartAPI {
+            constructor(chart, candleSeries) {
+                this.chart = chart;
+                this.candleSeries = candleSeries;
+            }
+            priceToY(price) { return this.candleSeries.priceToCoordinate(price); }
+            timeToX(time) { return this.chart.timeScale().timeToCoordinate(time); }
+            getSize() {
+                return { width: this.chart.options().width, height: this.chart.options().height };
+            }
+            // الحصول على إحداثيات الشمعة
+            getCandleX(indexFromEnd) {
+                const candles = dataEngine.getCandles();
+                if (indexFromEnd >= candles.length) return null;
+                const candle = candles[candles.length - 1 - indexFromEnd];
+                return this.timeToX(candle.time);
+            }
+        }
+
+        // ============================================
+        // 3. PLUGIN SYSTEM
+        // ============================================
+        class Plugin {
+            constructor(options = {}) {
+                this.id = Math.random().toString(36).substr(2, 9);
+                this.visible = options.visible !== false;
+                this.dirty = true;
+                this.options = options;
+                this.initialized = false;
+            }
+            init(api, dataEngine) {
+                this.api = api;
+                this.dataEngine = dataEngine;
+                this.initialized = true;
+                this.dirty = true;
+                this.onInit();
+            }
+            update(event, candles) {
+                if (!this.initialized) return;
+                this.dirty = true;
+                this.onUpdate(event, candles);
+            }
+            render(ctx) {
+                if (!this.visible || !this.dirty || !this.initialized) return;
+                this.onRender(ctx);
+                this.dirty = false;
+            }
+            onInit() {}
+            onUpdate(event, candles) {}
+            onRender(ctx) {}
+            markDirty() { this.dirty = true; }
+            setVisible(v) { this.visible = v; this.markDirty(); }
+        }
+
+        class PluginManager {
+            constructor() {
+                this.plugins = new Map();
+                this.globalDirty = true;
+            }
+            add(plugin) {
+                this.plugins.set(plugin.id, plugin);
+                return plugin.id;
+            }
+            get(id) { return this.plugins.get(id); }
+            initAll(api, dataEngine) {
+                this.plugins.forEach(p => p.init(api, dataEngine));
+            }
+            updateAll(event, candles) {
+                this.plugins.forEach(p => p.update(event, candles));
+            }
+            render(ctx, width, height) {
+                const dirtyPlugins = Array.from(this.plugins.values())
+                    .filter(p => p.visible && (p.dirty || this.globalDirty));
+                if (dirtyPlugins.length === 0 && !this.globalDirty) return;
+                if (this.globalDirty) ctx.clearRect(0, 0, width, height);
+                dirtyPlugins.forEach(p => p.render(ctx));
+                this.globalDirty = false;
+            }
+            markAllDirty() { this.globalDirty = true; this.plugins.forEach(p => p.markDirty()); }
+        }
+
+        const pluginManager = new PluginManager();
+
+        // ============================================
+        // 4. VOLUME PROFILE - فوق آخر 20 شمعة فقط!
+        // ============================================
+        class VolumeProfile20Plugin extends Plugin {
+            onInit() {
+                this.lookback = this.options.lookback || 20; // عدد الشمعات
+                this.rowSize = this.options.rowSize || 24; // صفوف
+                this.valueArea = this.options.valueArea || 0.7;
+                this.cache = null;
+                this.compute();
+            }
+
+            onUpdate(event, candles) {
+                this.compute();
+            }
+
+            compute() {
+                const allCandles = this.dataEngine.getCandles();
+                if (allCandles.length < this.lookback) return;
+
+                // آخر 20 شمعة فقط
+                const candles = allCandles.slice(-this.lookback);
+
+                const minPrice = Math.min(...candles.map(c => c.low));
+                const maxPrice = Math.max(...candles.map(c => c.high));
+                const priceRange = maxPrice - minPrice;
+                const rowHeight = priceRange / this.rowSize;
+
+                const rows = [];
+                let totalVolume = 0;
+
+                for (let i = 0; i < this.rowSize; i++) {
+                    const low = minPrice + (i * rowHeight);
+                    const high = low + rowHeight;
+                    let volume = 0;
+
+                    for (const candle of candles) {
+                        const overlap = Math.max(0, Math.min(candle.high, high) - Math.max(candle.low, low));
+                        if (overlap > 0) {
+                            volume += candle.volume || (Math.abs(candle.close - candle.open) * 100);
+                        }
+                    }
+
+                    rows.push({ low, high, volume, center: (low + high) / 2 });
+                    totalVolume += volume;
+                }
+
+                const poc = rows.reduce((max, row) => row.volume > max.volume ? row : max, rows[0]);
+
+                const sortedByVolume = [...rows].sort((a, b) => b.volume - a.volume);
+                let vaVolume = 0;
+                const valueAreaRows = [];
+                for (const row of sortedByVolume) {
+                    if (vaVolume >= totalVolume * this.valueArea) break;
+                    vaVolume += row.volume;
+                    valueAreaRows.push(row);
+                }
+
+                const vah = Math.max(...valueAreaRows.map(r => r.high));
+                const val = Math.min(...valueAreaRows.map(r => r.low));
+
+                // أول وآخر شمعة من الـ 20
+                const firstCandle = candles[0];
+                const lastCandle = candles[candles.length - 1];
+
+                this.cache = {
+                    rows,
+                    poc,
+                    vah,
+                    val,
+                    maxVolume: Math.max(...rows.map(r => r.volume)),
+                    firstTime: firstCandle.time,
+                    lastTime: lastCandle.time,
+                    minPrice,
+                    maxPrice
+                };
+
+                // تحديث الإحصائيات
+                document.getElementById('pocVal').textContent = poc.center.toFixed(2);
+                document.getElementById('vahVal').textContent = vah.toFixed(2);
+                document.getElementById('valVal').textContent = val.toFixed(2);
+
+                this.markDirty();
+            }
+
+            onRender(ctx) {
+                if (!this.cache) return;
+
+                const { rows, poc, vah, val, maxVolume, firstTime, lastTime } = this.cache;
+
+                // إحداثيات X للمنطقة (آخر 20 شمعة)
+                const x1 = this.api.timeToX(firstTime);
+                const x2 = this.api.timeToX(lastTime);
+
+                if (x1 === null || x2 === null) return;
+
+                const zoneLeft = Math.min(x1, x2);
+                const zoneRight = Math.max(x1, x2);
+                const zoneWidth = zoneRight - zoneLeft;
+
+                // عرض VP داخل المنطقة (30% من عرض الـ 20 شمعة)
+                const vpWidth = zoneWidth * 0.35;
+
+                // خلفية شفافة للمنطقة
+                ctx.save();
+                ctx.fillStyle = 'rgba(30, 37, 50, 0.3)';
+                ctx.fillRect(zoneLeft, 0, zoneWidth, this.api.getSize().height);
+                ctx.restore();
+
+                // رسم أعمدة الحجم
+                rows.forEach(row => {
+                    const y1 = this.api.priceToY(row.high);
+                    const y2 = this.api.priceToY(row.low);
+                    if (y1 === null || y2 === null) return;
+
+                    const barWidth = (row.volume / maxVolume) * vpWidth;
+                    const isVA = row.high <= vah && row.low >= val;
+                    const isPOC = row === poc;
+
+                    const x = zoneRight - barWidth; // من اليمين لليسار
+                    const y = Math.min(y1, y2);
+                    const h = Math.max(Math.abs(y2 - y1), 1);
+
+                    if (isPOC) {
+                        ctx.fillStyle = 'rgba(245, 158, 11, 0.9)';
+                    } else if (isVA) {
+                        ctx.fillStyle = 'rgba(59, 130, 246, 0.6)';
+                    } else {
+                        ctx.fillStyle = 'rgba(148, 163, 184, 0.3)';
+                    }
+
+                    ctx.fillRect(x, y, barWidth, h);
+
+                    // خط POC
+                    if (isPOC) {
+                        ctx.strokeStyle = '#f59e0b';
+                        ctx.lineWidth = 1.5;
+                        ctx.beginPath();
+                        ctx.moveTo(zoneLeft, y + h/2);
+                        ctx.lineTo(zoneRight, y + h/2);
+                        ctx.stroke();
+
+                        // نص POC
+                        ctx.fillStyle = '#f59e0b';
+                        ctx.font = 'bold 11px Segoe UI';
+                        ctx.fillText('POC', zoneLeft + 5, y + h/2 - 5);
+                    }
+                });
+
+                // خطوط VAH/VAL
+                this.drawLevelLine(ctx, vah, '#3b82f6', 'VAH', zoneLeft, zoneRight);
+                this.drawLevelLine(ctx, val, '#3b82f6', 'VAL', zoneLeft, zoneRight);
+
+                // حدود المنطقة
+                ctx.save();
+                ctx.strokeStyle = 'rgba(148, 163, 184, 0.3)';
+                ctx.lineWidth = 1;
+                ctx.setLineDash([4, 4]);
+                ctx.strokeRect(zoneLeft, 0, zoneWidth, this.api.getSize().height);
+                ctx.restore();
+
+                // Label "20"
+                ctx.save();
+                ctx.fillStyle = 'rgba(148, 163, 184, 0.6)';
+                ctx.font = 'bold 10px Segoe UI';
+                ctx.fillText('20', zoneLeft + 5, 15);
+                ctx.restore();
+            }
+
+            drawLevelLine(ctx, price, color, label, left, right) {
+                const y = this.api.priceToY(price);
+                if (y === null) return;
+                ctx.save();
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 1;
+                ctx.setLineDash([6, 4]);
+                ctx.beginPath();
+                ctx.moveTo(left, y);
+                ctx.lineTo(right, y);
+                ctx.stroke();
+                ctx.fillStyle = color;
+                ctx.font = 'bold 10px Segoe UI';
+                ctx.fillText(label, left + 5, y - 5);
+                ctx.restore();
+            }
+        }
+
+        // ============================================
+        // 5. باقي المؤشرات
+        // ============================================
+        class SignalArrowPlugin extends Plugin {
+            onRender(ctx) {
+                const x = this.api.timeToX(this.options.time);
+                const y = this.api.priceToY(this.options.price);
+                if (x === null || y === null) return;
+                const size = this.options.size || 10;
+                const dir = this.options.direction || 'up';
+                const color = this.options.color || (dir === 'up' ? '#10b981' : '#ef4444');
+
+                ctx.save();
+                ctx.fillStyle = color;
+                ctx.shadowColor = color;
+                ctx.shadowBlur = 10;
+                ctx.beginPath();
+                if (dir === 'up') {
+                    ctx.moveTo(x, y - size);
+                    ctx.lineTo(x - size/2, y + size/2);
+                    ctx.lineTo(x + size/2, y + size/2);
+                } else {
+                    ctx.moveTo(x, y + size);
+                    ctx.lineTo(x - size/2, y - size/2);
+                    ctx.lineTo(x + size/2, y - size/2);
+                }
+                ctx.closePath();
+                ctx.fill();
+
+                if (this.options.label) {
+                    ctx.fillStyle = '#e2e8f0';
+                    ctx.font = 'bold 11px Segoe UI';
+                    ctx.shadowBlur = 4;
+                    ctx.fillText(this.options.label, x + 12, dir === 'up' ? y - 2 : y + 12);
+                }
+                ctx.restore();
+            }
+        }
+
+        class PriceZonePlugin extends Plugin {
+            onRender(ctx) {
+                const y1 = this.api.priceToY(this.options.top);
+                const y2 = this.api.priceToY(this.options.bottom);
+                if (y1 === null || y2 === null) return;
+                ctx.save();
+                ctx.fillStyle = this.options.color || 'rgba(59, 130, 246, 0.1)';
+                ctx.fillRect(0, Math.min(y1, y2), this.api.getSize().width, Math.abs(y2 - y1));
+                ctx.restore();
+            }
+        }
+
+        class MovingAveragePlugin extends Plugin {
+            onInit() {
+                this.period = this.options.period || 20;
+                this.values = [];
+                this.calculate();
+            }
+            onUpdate() { this.calculate(); }
+            calculate() {
+                const candles = this.dataEngine.getCandles();
+                if (candles.length < this.period) return;
+                this.values = [];
+                for (let i = this.period - 1; i < candles.length; i++) {
+                    let sum = 0;
+                    for (let j = 0; j < this.period; j++) sum += candles[i - j].close;
+                    this.values.push({ time: candles[i].time, value: sum / this.period });
+                }
+                this.markDirty();
+            }
+            onRender(ctx) {
+                if (this.values.length < 2) return;
+                ctx.save();
+                ctx.strokeStyle = this.options.color || '#f59e0b';
+                ctx.lineWidth = this.options.width || 2;
+                ctx.beginPath();
+                let started = false;
+                this.values.forEach(point => {
+                    const x = this.api.timeToX(point.time);
+                    const y = this.api.priceToY(point.value);
+                    if (x === null || y === null) return;
+                    if (!started) { ctx.moveTo(x, y); started = true; }
+                    else ctx.lineTo(x, y);
+                });
+                ctx.stroke();
+                ctx.restore();
+            }
+        }
+
+        // ============================================
+        // 6. إعداد الشارت
+        // ============================================
+        const chartContainer = document.getElementById('chart');
+        const overlayCanvas = document.getElementById('overlay');
+        const overlayCtx = overlayCanvas.getContext('2d');
+
+        const chart = LightweightCharts.createChart(chartContainer, {
+            layout: { background: { color: '#0b0e14' }, textColor: '#94a3b8', fontSize: 11 },
+            grid: { vertLines: { color: '#1e2532', style: 2 }, horzLines: { color: '#1e2532', style: 2 } },
+            crosshair: {
+                mode: LightweightCharts.CrosshairMode.Normal,
+                vertLine: { color: '#3b82f6', width: 1, style: 2, labelBackgroundColor: '#3b82f6' },
+                horzLine: { color: '#3b82f6', width: 1, style: 2, labelBackgroundColor: '#3b82f6' }
+            },
+            rightPriceScale: { borderColor: '#1e2532', scaleMargins: { top: 0.1, bottom: 0.1 } },
+            timeScale: { borderColor: '#1e2532', timeVisible: true, secondsVisible: false, rightOffset: 12 },
+            handleScroll: { vertTouchDrag: false },
+            handleScale: { axisPressedMouseMove: false }
+        });
+
+        const candleSeries = chart.addCandlestickSeries({
+            upColor: '#10b981', downColor: '#ef4444', borderUpColor: '#10b981', borderDownColor: '#ef4444',
+            wickUpColor: '#10b981', wickDownColor: '#ef4444', priceFormat: { type: 'price', precision: 2, minMove: 0.01 }
+        });
+
+        const chartAPI = new ChartAPI(chart, candleSeries);
+
+        function resizeOverlay() {
+            const rect = chartContainer.getBoundingClientRect();
+            const dpr = window.devicePixelRatio || 1;
+            overlayCanvas.width = rect.width * dpr;
+            overlayCanvas.height = rect.height * dpr;
+            overlayCanvas.style.width = rect.width + 'px';
+            overlayCanvas.style.height = rect.height + 'px';
+            overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+            overlayCtx.scale(dpr, dpr);
+            pluginManager.markAllDirty();
+        }
+        resizeOverlay();
+
+        // ============================================
+        // 7. بيانات وهمية
+        // ============================================
+        let currentPrice = 97450, currentOpen = 97450, currentHigh = 97450, currentLow = 97450;
+        let currentVolume = 0, currentTime = Math.floor(Date.now() / 1000 / 60) * 60, lastClose = 97450;
+        const totalCandles = 300;
+
+        function generateInitialCandles() {
+            let time = currentTime - (totalCandles * 60), price = 96000;
+            const candles = [];
+            for (let i = 0; i < totalCandles; i++) {
+                const vol = price * 0.003;
+                const trend = (Math.random() - 0.48) * vol;
+                const open = price;
+                const close = price + trend + (Math.random() - 0.5) * vol * 0.5;
+                const high = Math.max(open, close) + Math.random() * vol * 0.4;
+                const low = Math.min(open, close) - Math.random() * vol * 0.4;
+                const volume = Math.floor(Math.random() * 1000 + 100);
+                candles.push({ time, open, high, low, close, volume });
+                price = close; time += 60;
+            }
+            lastClose = price;
+            currentPrice = lastClose; currentOpen = lastClose;
+            currentHigh = lastClose; currentLow = lastClose; currentTime = time;
+            dataEngine.setData(candles);
+            candleSeries.setData(candles);
+        }
+
+        function updateCurrentCandle() {
+            const vol = currentPrice * 0.001;
+            const change = (Math.random() - 0.48) * vol;
+            currentPrice += change;
+            if (currentPrice > currentHigh) currentHigh = currentPrice;
+            if (currentPrice < currentLow) currentLow = currentPrice;
+            currentVolume += Math.floor(Math.random() * 100 + 20);
+
+            const candle = { time: currentTime, open: currentOpen, high: currentHigh, low: currentLow, close: currentPrice, volume: currentVolume };
+            candleSeries.update(candle);
+            dataEngine.update(candle);
+
+            const changePct = ((currentPrice - lastClose) / lastClose * 100).toFixed(2);
+            const isUp = changePct >= 0;
+            document.getElementById('currentPrice').textContent = currentPrice.toFixed(2);
+            document.getElementById('priceChange').textContent = (isUp ? '+' : '') + changePct + '%';
+            document.getElementById('priceChange').style.color = isUp ? '#10b981' : '#ef4444';
+            document.getElementById('priceChange').style.background = isUp ? 'rgba(16,185,129,0.12)' : 'rgba(239,68,68,0.12)';
+        }
+
+        function newCandle() {
+            const last = dataEngine.getLast();
+            if (last) lastClose = last.close;
+            currentTime += 60;
+            currentOpen = currentPrice; currentHigh = currentPrice; currentLow = currentPrice; currentVolume = 0;
+        }
+
+        // ============================================
+        // 8. إضافة المؤشرات
+        // ============================================
+        // VP على 20 شمعة فقط!
+        const vpPlugin = new VolumeProfile20Plugin({ 
+            lookback: 20, 
+            rowSize: 24, 
+            valueArea: 0.7, 
+            visible: true 
+        });
+        const vpId = pluginManager.add(vpPlugin);
+
+        const indicators = {
+            zones: pluginManager.add(new PriceZonePlugin({ top: 98300, bottom: 98700, color: 'rgba(239, 68, 68, 0.15)', visible: false })),
+            ma: pluginManager.add(new MovingAveragePlugin({ period: 20, color: '#f59e0b', width: 2, visible: false }))
+        };
+
+        // إشارات
+        pluginManager.add(new SignalArrowPlugin({ 
+            time: currentTime - 800, price: 96800, direction: 'up', 
+            color: '#10b981', size: 12, label: 'BUY' 
+        }));
+        pluginManager.add(new SignalArrowPlugin({ 
+            time: currentTime - 400, price: 98200, direction: 'down', 
+            color: '#ef4444', size: 12, label: 'SELL' 
+        }));
+
+        pluginManager.initAll(chartAPI, dataEngine);
+        dataEngine.subscribe((event, candles) => pluginManager.updateAll(event, candles));
+
+        // ============================================
+        // 9. Render Loop
+        // ============================================
+        function renderLoop() {
+            const rect = chartContainer.getBoundingClientRect();
+            pluginManager.render(overlayCtx, rect.width, rect.height);
+            requestAnimationFrame(renderLoop);
+        }
+
+        chart.timeScale().subscribeVisibleTimeRangeChange(() => pluginManager.markAllDirty());
+        chart.subscribeCrosshairMove(() => pluginManager.markAllDirty());
+
+        window.addEventListener('resize', () => {
+            resizeOverlay();
+            chart.applyOptions({ width: chartContainer.clientWidth, height: chartContainer.clientHeight });
+        });
+
+        // ============================================
+        // 10. Controls
+        // ============================================
+        function toggleVP() {
+            const p = pluginManager.get(vpId);
+            if (p) { p.setVisible(!p.visible); document.querySelector('button[onclick="toggleVP()"]').classList.toggle('active'); }
+        }
+        function togglePOC() {
+            toggleVP(); // POC جزء من VP
+        }
+        function toggleZones() {
+            const p = pluginManager.get(indicators.zones);
+            if (p) { p.setVisible(!p.visible); document.querySelector('button[onclick="toggleZones()"]').classList.toggle('active'); }
+        }
+        function toggleMA() {
+            const p = pluginManager.get(indicators.ma);
+            if (p) { p.setVisible(!p.visible); document.querySelector('button[onclick="toggleMA()"]').classList.toggle('active'); }
+        }
+        function addSignal() {
+            const isBuy = Math.random() > 0.5;
+            const time = currentTime - Math.floor(Math.random() * 1000);
+            const price = 96000 + Math.random() * 3000;
+            const s = new SignalArrowPlugin({ 
+                time, price, direction: isBuy ? 'up' : 'down', 
+                color: isBuy ? '#10b981' : '#ef4444', size: 10,
+                label: isBuy ? 'BUY' : 'SELL'
+            });
+            const id = pluginManager.add(s);
+            s.init(chartAPI, dataEngine);
+            s.markDirty();
+        }
+
+        // ============================================
+        // 11. التشغيل
+        // ============================================
+        generateInitialCandles();
+        chart.timeScale().fitContent();
+        renderLoop();
+
+        let tickCount = 0;
+        setInterval(() => {
+            updateCurrentCandle();
+            tickCount++;
+            if (tickCount >= 20) { tickCount = 0; newCandle(); }
+        }, 200);
+    </script>
+</body>
+</html>
